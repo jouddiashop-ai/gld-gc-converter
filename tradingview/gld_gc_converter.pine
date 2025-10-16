@@ -1,0 +1,272 @@
+//@version=6
+indicator("GLD → GC Level Converter", overlay=true, max_lines_count=200, max_labels_count=200)
+
+// === Inputs ===
+symGLD       = input.string(defval="AMEX:GLD", title="Symbole GLD")
+symGC        = input.string(defval="COMEX:GCZ2025", title="Symbole GC")
+useChartTF   = input.bool(false, "Utiliser le timeframe du graphique")
+calibTF      = input.timeframe("D", "Timeframe de calibration")
+calibLen     = input.int(60, "Longueur fenêtre (N)", minval=10)
+outlierZ     = input.float(0.0, "Filtre outliers |z|>", step=0.1, minval=0.0)
+freezeCoeffs = input.bool(false, "Geler coefficients α/β")
+useManualCoeffs = input.bool(false, "Utiliser α/β manuels")
+alphaManual  = input.float(0.0, "α manuel")
+betaManual   = input.float(1.0, "β manuel")
+levelsCSV    = input.string("", "Niveaux GLD (label@valeur, séparés par virgules)")
+roundToTick  = input.float(0.1, "Arrondi (tick GC)", step=0.01, minval=0.0)
+showSpotConverted = input.bool(true, "Tracer GLD spot converti")
+plotInverse  = input.bool(false, "Afficher conversion inverse (GC→GLD)")
+
+// === Utility types & functions ===
+type RegressionResult
+    float alpha
+    float beta
+    float r2
+    float meanX
+    float meanY
+    float varX
+    float varY
+    float cov
+    int   count
+
+roundToTickFn(float value, float tick) =>
+    tick > 0 ? math.round(value / tick) * tick : value
+
+color colorForLabel(string label)
+    l = str.lower(label)
+    if str.contains(l, "zero")
+        color.orange
+    else if str.contains(l, "pos") or str.contains(l, "long")
+        color.teal
+    else if str.contains(l, "neg") or str.contains(l, "short")
+        color.red
+    else if str.contains(l, "gex")
+        color.blue
+    else
+        color.new(color.gray, 0)
+
+calcRegression(series float xSeries, series float ySeries, int len, float zThresh) =>
+    var float[] xsRaw = array.new_float()
+    var float[] ysRaw = array.new_float()
+    array.clear(xsRaw)
+    array.clear(ysRaw)
+    for i = 0 to len - 1
+        x = xSeries[i]
+        y = ySeries[i]
+        if not na(x) and not na(y)
+            array.push(xsRaw, x)
+            array.push(ysRaw, y)
+    countRaw = array.size(xsRaw)
+    result = RegressionResult.new(na, na, na, na, na, na, na, na, countRaw)
+    if countRaw < len
+        result
+    else
+        float sumX = 0.0
+        float sumY = 0.0
+        float sumX2 = 0.0
+        float sumY2 = 0.0
+        for i = 0 to countRaw - 1
+            xv = array.get(xsRaw, i)
+            yv = array.get(ysRaw, i)
+            sumX += xv
+            sumY += yv
+            sumX2 += xv * xv
+            sumY2 += yv * yv
+        meanX = sumX / countRaw
+        meanY = sumY / countRaw
+        varXRaw = math.max(sumX2 / countRaw - meanX * meanX, 0)
+        varYRaw = math.max(sumY2 / countRaw - meanY * meanY, 0)
+        stdevX = varXRaw > 0 ? math.sqrt(varXRaw) : 0.0
+        stdevY = varYRaw > 0 ? math.sqrt(varYRaw) : 0.0
+        float sumXF = 0.0
+        float sumYF = 0.0
+        float sumXYF = 0.0
+        float sumX2F = 0.0
+        float sumY2F = 0.0
+        int countF = 0
+        for i = 0 to countRaw - 1
+            xv = array.get(xsRaw, i)
+            yv = array.get(ysRaw, i)
+            keep = true
+            if zThresh > 0
+                zx = stdevX > 0 ? (xv - meanX) / stdevX : 0
+                zy = stdevY > 0 ? (yv - meanY) / stdevY : 0
+                keep := math.abs(zx) <= zThresh and math.abs(zy) <= zThresh
+            if keep
+                sumXF += xv
+                sumYF += yv
+                sumXYF += xv * yv
+                sumX2F += xv * xv
+                sumY2F += yv * yv
+                countF += 1
+        if countF < 2
+            result
+        else
+            meanXF = sumXF / countF
+            meanYF = sumYF / countF
+            cov = sumXYF / countF - meanXF * meanYF
+            varXF = math.max(sumX2F / countF - meanXF * meanXF, 0)
+            varYF = math.max(sumY2F / countF - meanYF * meanYF, 0)
+            beta = varXF > 0 ? cov / varXF : na
+            alpha = na(beta) ? na : meanYF - beta * meanXF
+            corr = varXF > 0 and varYF > 0 ? cov / math.sqrt(varXF * varYF) : na
+            r2 = not na(corr) ? corr * corr : na
+            RegressionResult.new(alpha, beta, r2, meanXF, meanYF, varXF, varYF, cov, countF)
+
+// === Data retrieval ===
+calibTfActual = useChartTF ? timeframe.period : calibTF
+
+barMergeSetting = barmerge.gaps_on
+lookaheadMode = barmerge.lookahead_off
+
+seriesGLD = request.security(symGLD, calibTfActual, close, lookahead=lookaheadMode, gaps=barMergeSetting)
+seriesGC  = request.security(symGC, calibTfActual, close, lookahead=lookaheadMode, gaps=barMergeSetting)
+seriesTime = request.security(symGC, calibTfActual, time, lookahead=lookaheadMode, gaps=barMergeSetting)
+
+// === Regression calculation ===
+var float alphaStored = na
+var float betaStored = na
+var float r2Stored = na
+var int   nStored = 0
+var int   lastUpdateT = na
+
+reg = calcRegression(seriesGLD, seriesGC, calibLen, outlierZ)
+validReg = not na(reg.alpha) and not na(reg.beta)
+
+if not freezeCoeffs and not useManualCoeffs and validReg
+    alphaStored := reg.alpha
+    betaStored := reg.beta
+    r2Stored := reg.r2
+    nStored := reg.count
+    lastUpdateT := seriesTime
+
+alphaEff = useManualCoeffs ? alphaManual : alphaStored
+betaEff  = useManualCoeffs ? betaManual : betaStored
+r2Eff    = useManualCoeffs ? na : r2Stored
+nEff     = useManualCoeffs ? calibLen : nStored
+lastTimeEff = lastUpdateT
+
+insufficient = not useManualCoeffs and (na(alphaEff) or na(betaEff))
+
+// compute inverse coefficients if needed
+alphaInv = na
+betaInv = na
+if validReg
+    betaInv := reg.varY > 0 ? reg.cov / reg.varY : na
+    alphaInv := not na(betaInv) ? reg.meanX - betaInv * reg.meanY : na
+
+// === Levels parsing ===
+var line[] levelLines = array.new_line()
+var label[] levelLabels = array.new_label()
+
+clearExtra(int keep)
+    while array.size(levelLines) > keep
+        line ln = array.pop(levelLines)
+        line.delete(ln)
+    while array.size(levelLabels) > keep
+        label lb = array.pop(levelLabels)
+        label.delete(lb)
+
+setLine(int idx, float price, string text, color clr)
+    line ln = idx < array.size(levelLines) ? array.get(levelLines, idx) : na
+    if na(ln)
+        ln := line.new(bar_index - 1, price, bar_index, price, extend=extend.right, xloc=xloc.bar_index, color=clr, width=2)
+        if idx < array.size(levelLines)
+            array.set(levelLines, idx, ln)
+        else
+            array.push(levelLines, ln)
+    line.set_xy1(ln, bar_index - 1, price)
+    line.set_xy2(ln, bar_index, price)
+    line.set_extend(ln, extend.right)
+    line.set_color(ln, clr)
+    label lb = idx < array.size(levelLabels) ? array.get(levelLabels, idx) : na
+    if na(lb)
+        lb := label.new(bar_index, price, text, xloc=xloc.bar_index, yloc=yloc.price, color=color.new(color.black, 100), style=label.style_label_right, textcolor=clr)
+        if idx < array.size(levelLabels)
+            array.set(levelLabels, idx, lb)
+        else
+            array.push(levelLabels, lb)
+    label.set_x(lb, bar_index)
+    label.set_y(lb, price)
+    label.set_text(lb, text)
+    label.set_textcolor(lb, clr)
+var string[] parsedLabels = array.new_string()
+var float[] parsedValues = array.new_float()
+array.clear(parsedLabels)
+array.clear(parsedValues)
+
+if str.length(str.trim(levelsCSV)) > 0
+    parts = str.split(levelsCSV, ",")
+    for idx = 0 to array.size(parts) - 1
+        rawPart = str.trim(array.get(parts, idx))
+        if str.length(rawPart) > 0
+            hasLabel = str.contains(rawPart, "@")
+            labelTxt = hasLabel ? str.trim(str.split(rawPart, "@")[0]) : "GLD " + rawPart
+            valueTxt = hasLabel ? str.trim(str.split(rawPart, "@")[1]) : rawPart
+            value = str.tonumber(valueTxt)
+            if not na(value)
+                array.push(parsedLabels, labelTxt)
+                array.push(parsedValues, value)
+
+levelCount = array.size(parsedValues)
+
+if insufficient or na(alphaEff) or na(betaEff)
+    clearExtra(0)
+else
+    for i = 0 to levelCount - 1
+        gldLevel = array.get(parsedValues, i)
+        labelTxt = array.get(parsedLabels, i)
+        gcLevelRaw = alphaEff + betaEff * gldLevel
+        gcLevel = roundToTickFn(gcLevelRaw, roundToTick)
+        clr = colorForLabel(labelTxt)
+        descr = str.format("{0} → GC {1}", labelTxt, str.tostring(gcLevel, format.mintick))
+        descr := descr + str.format("\nα={0}, β={1}, R²={2}", str.tostring(alphaEff, format.mintick), str.tostring(betaEff, format.mintick), na(r2Eff) ? "n/a" : str.tostring(r2Eff, format.mintick))
+        setLine(i, gcLevel, descr, clr)
+    clearExtra(levelCount)
+
+// === Spot converted plot ===
+float currentSpot = na
+if not insufficient and not na(seriesGLD)
+    currentSpot := alphaEff + betaEff * seriesGLD
+plot(showSpotConverted and not insufficient ? currentSpot : na, title="GLD Spot Converti", color=color.yellow, linewidth=2)
+
+// === Inverse conversion output (if enabled) ===
+float invLevel = na
+if plotInverse and not na(alphaInv) and not na(betaInv)
+    invLevel := alphaInv + betaInv * close
+plot(plotInverse ? invLevel : na, title="GC→GLD converti", color=color.new(color.purple, 0), linewidth=2)
+
+// === Table display ===
+var table infoTable = table.new(position.top_right, 1, 7, border_width=1, bgcolor=color.new(color.black, 80))
+
+statusText = insufficient ? "Calibration insuffisante" : "OK"
+if useManualCoeffs
+    statusText := "Coeffs manuels"
+
+lastTimeStr = not na(lastTimeEff) ? str.format("{0,date,yyyy-MM-dd} {0,time,HH:mm}", lastTimeEff) : "n/a"
+r2Str = na(r2Eff) ? "n/a" : str.tostring(r2Eff, format.mintick)
+alphaStr = na(alphaEff) ? "n/a" : str.tostring(alphaEff, format.mintick)
+betaStr = na(betaEff) ? "n/a" : str.tostring(betaEff, format.mintick)
+statusColor = useManualCoeffs ? color.orange : (insufficient or (not na(r2Eff) and r2Eff < 0.2) ? color.red : color.lime)
+
+if barstate.islast
+    table.cell(infoTable, 0, 0, str.format("α = {0}", alphaStr), text_color=color.white)
+    table.cell(infoTable, 0, 1, str.format("β = {0}", betaStr), text_color=color.white)
+    table.cell(infoTable, 0, 2, str.format("R² = {0}", r2Str), text_color=color.white)
+    table.cell(infoTable, 0, 3, str.format("N = {0}", useManualCoeffs ? str.tostring(calibLen) : str.tostring(nEff)), text_color=color.white)
+    table.cell(infoTable, 0, 4, str.format("TF = {0}", calibTfActual), text_color=color.white)
+    table.cell(infoTable, 0, 5, str.format("Maj = {0}", lastTimeStr), text_color=color.white)
+    table.cell(infoTable, 0, 6, str.format("Statut = {0}", statusText), text_color=statusColor)
+
+var label statusLabel = na
+if barstate.islast
+    if insufficient
+        if na(statusLabel)
+            statusLabel := label.new(bar_index, high, "Calibration insuffisante", xloc=xloc.bar_index, yloc=yloc.price, color=color.new(color.red, 70), textcolor=color.white, style=label.style_label_down)
+        else
+            label.set_x(statusLabel, bar_index)
+            label.set_y(statusLabel, high)
+            label.set_text(statusLabel, "Calibration insuffisante")
+    else if not na(statusLabel)
+        label.delete(statusLabel)
+        statusLabel := na
